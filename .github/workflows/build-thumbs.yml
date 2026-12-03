@@ -1,13 +1,23 @@
 # ═══════════════════════════════════════════════════════════════════════════
-# توليد المصغّرات + تحديث files.json تلقائياً
+# مرجع فقط — هذا الملف لا يعمل من هذا المستودع (تطبيق فلاتر، لا صور فيه).
+# انسخه إلى كل مستودع صور تابع لـ AdminConfig.owner في lib/admin_panel.dart
+# (All-images, sport, anime_wallpapers, cars, nature, space, imag-16-9)
+# بالمسار: .github/workflows/build-thumbs.yml
+# (واحذف update-files.yml من نفس المستودع إن وُجد، فهذا يقوم بعمله وأكثر)
+# بعد نسخ الملف شغّله مرة واحدة من Actions ← Build thumbs ← Run workflow
+# ليضيف تواريخ الصور الموجودة اعتماداً على سجل Git، بما فيها الصور المرفوعة سابقاً.
 # ───────────────────────────────────────────────────────────────────────────
-# يحل محل update-files.yml — ضعه في كل مستودع صور بالمسار:
-#     .github/workflows/build-thumbs.yml
-# (واحذف update-files.yml إن كنت أضفته، فهذا يقوم بعمله وأكثر)
+# توليد المصغّرات + تحديث files.json تلقائياً
 #
 # ماذا يفعل: عند رفع أي صورة جديدة يولّد نسخة webp بعرض 480 بكسل داخل مجلد
 # thumbs/ ثم يكتب files.json. النتيجة أن التطبيق يحمّل ~35 كيلوبايت بدل
 # 3 ميجابايت لكل صورة في الشبكات — أي أسرع بعشرات المرات وبذاكرة أقل بكثير.
+#
+# ✅ إزالة تكرار الاسم: لو وُجد أكثر من ملف بنفس الرقم/الاسم بامتدادات
+# مختلفة (مثلاً 1.jpg و1.png في نفس المستودع — حالة شاذة لا يُفترض حدوثها
+# عبر لوحة الإدارة لكنها ممكنة برفع يدوي من GitHub) نُبقي أول ملف فقط في
+# files.json ونطبع تحذيراً بالباقي بدل تضمينه، لأن هذا هو نمط عطل "نفس
+# الصورة تظهر مرتين باسمين مختلفين" الذي رُصد في التطبيق.
 #
 # ⚠️ تفعيل صلاحية الكتابة مرة واحدة لكل مستودع:
 #     Settings ← Actions ← General ← Workflow permissions
@@ -21,6 +31,7 @@ on:
     branches: [main]
     paths-ignore:
       - 'files.json'
+      - 'upload_dates.json'
       - 'thumbs/**'
       - '.github/**'
   workflow_dispatch:
@@ -38,6 +49,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install ImageMagick + webp
         run: sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick webp
@@ -53,7 +66,7 @@ jobs:
           QUALITY = 72      # جودة webp
 
           os.makedirs(THUMB_DIR, exist_ok=True)
-          files = []
+          candidates = []
 
           for root, dirs, names in os.walk('.'):
               dirs[:] = [d for d in dirs if d not in ('.git', '.github', THUMB_DIR)]
@@ -61,13 +74,68 @@ jobs:
                   if not name.lower().endswith(EXTS):
                       continue
                   path = os.path.relpath(os.path.join(root, name), '.').replace(os.sep, '/')
-                  files.append(path)
+                  candidates.append(path)
 
           def sort_key(p):
               stem = os.path.splitext(os.path.basename(p))[0]
               return (0, int(stem)) if stem.isdigit() else (1, stem.lower())
 
-          files.sort(key=sort_key)
+          candidates.sort(key=sort_key)
+
+          # ✅ إزالة التكرار حسب الاسم بعد حذف الامتداد وتصغير الأحرف —
+          # نفس المنطق المستخدم في التطبيق (GitHubService.getWallpapers)
+          # كي لا تُكتب صورتان بنفس الرقم/الاسم في files.json.
+          files = []
+          seen = {}
+          for path in candidates:
+              stem = os.path.splitext(os.path.basename(path))[0].lower()
+              if stem in seen:
+                  print(f'⚠️ اسم مكرر تم تجاهله: {path} (موجود مسبقاً: {seen[stem]})')
+                  continue
+              seen[stem] = path
+              files.append(path)
+
+          uploaded_at = {}
+          try:
+              with open('files.json', encoding='utf-8') as f:
+                  previous_manifest = json.load(f)
+              if isinstance(previous_manifest, dict):
+                  dates = previous_manifest.get('uploadedAt', {})
+                  if isinstance(dates, dict):
+                      uploaded_at.update(dates)
+          except FileNotFoundError:
+              pass
+
+          try:
+              with open('upload_dates.json', encoding='utf-8') as f:
+                  previous_dates = json.load(f)
+              if isinstance(previous_dates, dict):
+                  uploaded_at.update(previous_dates)
+          except FileNotFoundError:
+              pass
+
+          with open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8') as f:
+              event = json.load(f)
+          for commit in event.get('commits', []):
+              timestamp = commit.get('timestamp')
+              if not timestamp:
+                  continue
+              changed = commit.get('added', []) + commit.get('modified', [])
+              for path in changed:
+                  if path in files:
+                      uploaded_at[path] = timestamp
+
+          # Backfill existing images when this workflow is first installed or
+          # manually run. The default shallow checkout cannot see their history.
+          for path in files:
+              if path in uploaded_at:
+                  continue
+              result = subprocess.run(
+                  ['git', 'log', '-1', '--format=%cI', '--', path],
+                  check=True, capture_output=True, text=True)
+              timestamp = result.stdout.strip()
+              if timestamp:
+                  uploaded_at[path] = timestamp
 
           made = skipped = failed = 0
           for path in files:
@@ -87,16 +155,23 @@ jobs:
                   failed += 1
 
           # thumbs: true تخبر التطبيق أن مجلد المصغّرات جاهز فيستخدمه
-          manifest = {'thumbs': failed == 0 and len(files) > 0, 'files': files}
+          manifest = {
+              'thumbs': failed == 0 and len(files) > 0,
+              'files': files,
+              'uploadedAt': uploaded_at,
+          }
           with open('files.json', 'w', encoding='utf-8') as f:
               json.dump(manifest, f, ensure_ascii=False, indent=0)
 
-          print(f'✅ {len(files)} صورة | مصغّرات جديدة: {made} | موجودة: {skipped} | فشل: {failed}')
+          with open('upload_dates.json', 'w', encoding='utf-8') as f:
+              json.dump(uploaded_at, f, ensure_ascii=False, indent=0)
+
+          print(f'✅ {len(files)} صورة | مصغّرات جديدة: {made} | موجودة: {skipped} | فشل: {failed} | أسماء متجاهلة: {len(candidates) - len(files)}')
           EOF
 
       - name: Commit
         run: |
-          git add -A files.json thumbs
+          git add -A files.json upload_dates.json thumbs
           if git diff --cached --quiet; then
             echo "لا تغيير"
             exit 0
